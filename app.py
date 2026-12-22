@@ -1,16 +1,22 @@
 
-"""LazyMovie: Catalogue-grounded movie and TV recommendations."""
+"""LazyMovie: LLM-planned, TMDB-grounded movie and TV recommendations.
+
+The LLM turns a request into a TMDB search plan; Python validates the plan
+against TMDB's real genres and keywords, runs it, and ranks the results.
+The LLM never names titles itself, so every recommendation exists.
+"""
 
 import json
 import os
 import re
+from datetime import date
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
 
+import httpx
 import requests
 from dotenv import load_dotenv
-from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
 from ollama import ResponseError
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -27,142 +33,111 @@ CHARACTER_FILE = Path(__file__).with_name("character_profiles.json")
 MODEL_NAME = "qwen3:4b"
 MAX_RECOMMENDATIONS = 3
 DISCOVERY_PAGES = 2
+MAX_KEYWORDS = 3
+MAX_ROUNDS = 6
 
-GENRE_ALIASES = {
-    "romantic": "romance",
-    "romcom": "romance",
-    "romantic comedy": "romance",
-    "funny": "comedy",
-    "humorous": "comedy",
-    "sci-fi": "science fiction",
-    "scifi": "science fiction",
-}
-
-CONTENT_ALIASES = {
-    "any": "either",
-    "unknown": "either",
-    "film": "movie",
-    "movies": "movie",
-    "tv": "tv_show",
-    "show": "tv_show",
-    "series": "tv_show",
-}
-
-ANIMATION_ALIASES = {
-    "unknown": "any",
-    "none": "any",
-    "animated": "animation",
-}
+# Talk shows, reality TV and news rarely suit "something to watch".
+TV_NOISE_GENRES = {10767: "talk", 10764: "reality", 10763: "news"}
 
 
-# Structured preferences
+# Search plan
 
-class UserPreferences(BaseModel):
-    """Normalized preferences extracted from a viewing request."""
+def _as_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return value
+    return [
+        item.strip() for item in value
+        if isinstance(item, str) and item.strip()
+    ]
 
-    mood: list[str] = Field(default_factory=list)
-    energy_level: Literal[
-        "low", "medium", "high", "unknown"
-    ] = "unknown"
 
-    genres: list[str] = Field(default_factory=list)
-    actors: list[str] = Field(default_factory=list)
+def _as_text(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if value.casefold() in ("", "null", "none", "unknown", "any"):
+        return None
+    return value
 
-    content_type: Literal[
-        "movie", "tv_show", "either"
-    ] = "either"
 
-    animation_preference: Literal[
-        "anime", "animation", "any"
-    ] = "any"
+class SearchPlan(BaseModel):
+    """What the LLM wants searched, before validation against TMDB."""
 
-    tone: str = "unknown"
-    themes: list[str] = Field(default_factory=list)
-    character_preferences: list[str] = Field(
-        default_factory=list
+    summary: str = ""
+    question: str | None = None
+    media: list[Literal["movie", "tv"]] = Field(
+        default_factory=lambda: ["movie", "tv"]
     )
-    exclusions: list[str] = Field(default_factory=list)
+    genres: list[str] = Field(default_factory=list)
+    exclude_genres: list[str] = Field(default_factory=list)
+    language: str | None = None
+    released_after: str | None = None
+    released_before: str | None = None
+    actor: str | None = None
+    keywords: list[str] = Field(default_factory=list)
+    synopsis_words: list[str] = Field(default_factory=list)
+    character_traits: list[str] = Field(default_factory=list)
 
     @field_validator(
-        "mood",
-        "genres",
-        "actors",
-        "themes",
-        "character_preferences",
-        "exclusions",
+        "genres", "exclude_genres", "keywords",
+        "synopsis_words", "character_traits",
         mode="before",
     )
     @classmethod
-    def normalize_list(cls, value):
-        if value is None:
-            return []
+    def lists(cls, value):
+        return _as_list(value)
 
-        if isinstance(value, str):
-            value = [value]
-
-        if isinstance(value, list):
-            return [
-                item.strip()
-                for item in value
-                if isinstance(item, str)
-                and item.strip()
-                and item.strip().casefold() != "unknown"
-            ]
-
-        return value
-
-    @field_validator("content_type", mode="before")
+    @field_validator("media", mode="before")
     @classmethod
-    def normalize_content(cls, value):
-        if value is None or value == "":
-            return "either"
+    def media_types(cls, value):
+        aliases = {
+            "movies": "movie", "film": "movie", "films": "movie",
+            "tv_show": "tv", "show": "tv", "shows": "tv",
+            "series": "tv",
+        }
+        media = []
+        for item in _as_list(value):
+            item = aliases.get(item.casefold(), item.casefold())
+            if item in ("movie", "tv") and item not in media:
+                media.append(item)
+        return media or ["movie", "tv"]
 
-        if isinstance(value, str):
-            value = value.strip().casefold()
-            return CONTENT_ALIASES.get(value, value) or "either"
-
-        return value
-
-    @field_validator("animation_preference", mode="before")
+    @field_validator(
+        "question", "language", "actor",
+        "released_after", "released_before",
+        mode="before",
+    )
     @classmethod
-    def normalize_animation(cls, value):
-        if value is None or value == "":
-            return "any"
+    def text(cls, value):
+        return _as_text(value)
 
-        if isinstance(value, str):
-            value = value.strip().casefold()
-            return ANIMATION_ALIASES.get(value, value) or "any"
-
-        return value
-
-    @field_validator("energy_level", mode="before")
+    @field_validator("summary", mode="before")
     @classmethod
-    def normalize_energy(cls, value):
-        if value is None:
-            return "unknown"
+    def summary_text(cls, value):
+        return _as_text(value) or ""
 
-        if isinstance(value, str):
-            value = value.strip().casefold()
-            if value in ("", "none", "unspecified"):
-                return "unknown"
-
-        return value
-
-    @field_validator("tone", mode="before")
+    @field_validator("language", mode="after")
     @classmethod
-    def normalize_tone(cls, value):
-        if not isinstance(value, str) or not value.strip():
-            return "unknown"
+    def language_code(cls, value):
+        if value and re.fullmatch(r"[a-z]{2}", value.casefold()):
+            return value.casefold()
+        return None
 
-        return value.strip().casefold()
-
-    @field_validator("genres")
+    @field_validator("released_after", "released_before", mode="after")
     @classmethod
-    def normalize_genres(cls, values):
-        return list(dict.fromkeys(
-            GENRE_ALIASES.get(value.casefold(), value.casefold())
-            for value in values
-        ))
+    def iso_date(cls, value):
+        if not value:
+            return None
+        if re.fullmatch(r"\d{4}", value):
+            value += "-01-01"
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            return None
 
 
 class CharacterProfile(BaseModel):
@@ -177,128 +152,6 @@ class CharacterProfile(BaseModel):
     genres: list[str]
     animation: str = "none"
     provenance: str = "Manually curated"
-
-
-# Preference extraction
-
-llm = ChatOllama(
-    model=MODEL_NAME,
-    temperature=0.1,
-    format="json",
-    reasoning=False,
-    num_predict=300,
-    repeat_penalty=1.2,
-)
-
-prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        """Extract viewing preferences as a JSON object.
-
-Fields:
-mood, energy_level, genres, actors, content_type,
-animation_preference, tone, themes,
-character_preferences, exclusions.
-
-Rules:
-- Only extract information supported by the request.
-- Mood describes the viewer's current emotions.
-- Tone describes the desired entertainment atmosphere.
-- Genres describe entertainment categories.
-- Themes describe topics or settings.
-- Character preferences describe fictional characters.
-- Actor names are not character descriptions.
-- Content type must be movie, tv_show, or either.
-- Animation must be anime, animation, or any.
-- Energy must be low, medium, high, or unknown.
-- Use [] for unspecified lists.
-- Use unknown for unspecified tone and energy.
-- A funny or humorous request generally implies comedy.
-- A laid-back request describes viewing tone,
-  not necessarily the viewer's own mood.
-- Return valid JSON only."""
-    ),
-    ("human", "{request}"),
-])
-
-preference_chain = prompt | llm
-
-
-def apply_explicit_preferences(
-    request: str,
-    preferences: UserPreferences,
-) -> UserPreferences:
-    """Recover common explicit constraints missed by the model."""
-
-    text = request.casefold()
-
-    if re.search(r"\b(funny|comedy|comedic|hilarious)\b", text):
-        if "comedy" not in preferences.genres:
-            preferences.genres.append("comedy")
-
-    if re.search(r"\b(romance|romantic|romcom)\b", text):
-        if "romance" not in preferences.genres:
-            preferences.genres.append("romance")
-
-    if re.search(r"\banime\b", text):
-        preferences.animation_preference = "anime"
-
-    if re.search(r"\b(movie|film)\b", text):
-        preferences.content_type = "movie"
-
-    if re.search(r"\b(series|tv show)\b", text):
-        preferences.content_type = "tv_show"
-
-    if re.search(
-        r"\b(low-key|laid-back|chill|relaxing)\b", text
-    ):
-        if preferences.tone in ("unknown", "funny"):
-            preferences.tone = "lighthearted and relaxed"
-
-        preferences.mood = [
-            mood for mood in preferences.mood
-            if mood.casefold() not in (
-                "low-key", "laid-back", "chill"
-            )
-        ]
-
-    return preferences
-
-
-def fallback_preferences(request: str) -> UserPreferences:
-    """Provide a conservative fallback when LLM parsing fails."""
-
-    return apply_explicit_preferences(
-        request, UserPreferences()
-    )
-
-
-def extract_preferences(request: str) -> UserPreferences:
-    """Extract preferences, with fallback for malformed LLM output."""
-
-    try:
-        response = preference_chain.invoke({
-            "request": request,
-        })
-
-        preferences = UserPreferences.model_validate(
-            json.loads(response.content)
-        )
-
-    except (
-        json.JSONDecodeError,
-        ValidationError,
-        ValueError,
-        ResponseError,
-    ) as error:
-        print(
-            "\nWarning: Preference extraction failed. "
-            "Using basic explicit-constraint parsing."
-        )
-        print(f"Details: {error}")
-        preferences = fallback_preferences(request)
-
-    return apply_explicit_preferences(request, preferences)
 
 
 # TMDB client
@@ -322,47 +175,39 @@ def tmdb_get(endpoint: str, params=None) -> dict:
     return response.json()
 
 
-def get_genres(media_type: str) -> dict[str, int]:
-    """Retrieve supported TMDB genres."""
-
-    data = tmdb_get(f"/genre/{media_type}/list")
-
-    return {
-        item["name"].casefold(): item["id"]
-        for item in data.get("genres", [])
-    }
+_GENRES = {}
 
 
-def genre_filter(
-    preferences: UserPreferences,
-    media_type: str,
-) -> list[int] | None:
-    """Translate genres into TMDB filters."""
+def tmdb_genres(media_type: str) -> list[dict]:
+    """TMDB's genre list for movies or TV, cached per run."""
 
-    available = get_genres(media_type)
-    names = list(preferences.genres)
+    if media_type not in _GENRES:
+        _GENRES[media_type] = tmdb_get(
+            f"/genre/{media_type}/list"
+        ).get("genres", [])
+    return _GENRES[media_type]
 
-    if preferences.animation_preference != "any":
-        names.append("animation")
 
-    resolved = []
+def genre_lookup(media_type: str) -> dict[str, int]:
+    """Map genre names, including halves of merged TV genres, to ids.
 
-    for name in names:
-        name = GENRE_ALIASES.get(
-            name.casefold(), name.casefold()
-        )
+    TMDB merges some TV genres ("Sci-Fi & Fantasy"), so "science fiction"
+    or "fantasy" must still find the right TV genre.
+    """
 
-        if name in available:
-            resolved.append(available[name])
+    lookup = {}
+    for genre in tmdb_genres(media_type):
+        name = genre["name"].casefold()
+        lookup[name] = genre["id"]
+        for part in name.split(" & "):
+            part = {"sci-fi": "science fiction"}.get(part, part)
+            lookup.setdefault(part, genre["id"])
+    lookup.setdefault("sci-fi", lookup.get("science fiction"))
+    return {name: id_ for name, id_ in lookup.items() if id_}
 
-        elif media_type == "tv" and name == "romance":
-            # TMDB has no dedicated TV romance genre.
-            continue
 
-        else:
-            return None
-
-    return list(dict.fromkeys(resolved))
+def genre_names(media_type: str) -> dict[int, str]:
+    return {g["id"]: g["name"] for g in tmdb_genres(media_type)}
 
 
 def format_title(item: dict, media_type: str) -> dict:
@@ -386,295 +231,338 @@ def format_title(item: dict, media_type: str) -> dict:
         "original_language": item.get("original_language", ""),
         "vote_average": item.get("vote_average") or 0,
         "vote_count": item.get("vote_count") or 0,
+        "popularity": item.get("popularity") or 0,
     }
 
 
-def discover_titles(
-    preferences: UserPreferences,
-) -> list[dict]:
-    """Discover catalogue titles using supported filters."""
+# Planning with the LLM
 
-    media_types = (
-        ["movie", "tv"]
-        if preferences.content_type == "either"
-        else [
-            "movie" if preferences.content_type == "movie"
-            else "tv"
+llm = ChatOllama(
+    model=MODEL_NAME,
+    temperature=0.1,
+    format="json",
+    reasoning=False,
+    num_predict=400,
+    repeat_penalty=1.1,
+)
+
+
+def system_prompt() -> str:
+    movie_genres = ", ".join(g["name"] for g in tmdb_genres("movie"))
+    tv_genres = ", ".join(g["name"] for g in tmdb_genres("tv"))
+
+    return f"""You plan searches of The Movie Database (TMDB) for a viewer.
+Today is {date.today().isoformat()}.
+
+Reply with one JSON object with these fields:
+- summary: one short sentence describing what you are searching for.
+- question: null, unless the request is too vague to search at all; then
+  one short question for the viewer and leave the other fields empty.
+- media: ["movie"], ["tv"] or ["movie", "tv"]. Use both unless the viewer
+  says film/movie or show/series. Bollywood means movie.
+- genres: genres the titles should have, using ONLY these names.
+  Movie genres: {movie_genres}
+  TV genres: {tv_genres}
+- exclude_genres: genres to avoid, from the same lists. "Nothing scary" or
+  "not too dark" means exclude Horror (and Thriller for "dark").
+  "Live action" or "no anime/cartoons" means exclude Animation.
+- language: two-letter original language, e.g. "hi" for Bollywood/Hindi,
+  "ko" for Korean, "ja" for anime/Japanese; otherwise null.
+- released_after / released_before: YYYY-MM-DD, or null unless the viewer
+  mentions when. "Recent" or "new" means about the last two years; "90s"
+  means 1990-01-01 to 1999-12-31.
+- actor: one actor's full name if the viewer names one, else null.
+- keywords: [] unless the viewer names a concrete subject or setting; then
+  up to 3 TMDB-style tags, e.g. "new york city", "time travel", "heist".
+  Never moods or genres.
+- synopsis_words: 3-6 single words a matching plot summary would likely
+  contain, reflecting the mood, e.g. tense -> suspense, danger, survival.
+- character_traits: single words describing a wanted character, e.g.
+  "blond", "moody", "lead"; [] if none.
+
+Never name specific titles. Only include constraints the viewer asked for
+or clearly implied.
+
+Example: "a funny Korean show from the last few years, nothing too sad"
+{{"summary": "Recent Korean comedy series that is light rather than sad",
+ "question": null, "media": ["tv"], "genres": ["Comedy"],
+ "exclude_genres": [], "language": "ko",
+ "released_after": "{date.today().year - 3}-01-01", "released_before": null,
+ "actor": null, "keywords": [],
+ "synopsis_words": ["funny", "quirky", "heartwarming", "friendship"],
+ "character_traits": []}}"""
+
+
+TIME_WORDS = re.compile(
+    r"\d|\b(recent|recently|new|newer|newest|latest|old|older|classic"
+    r"|year|years|decade|decades|century|era|today|current|modern"
+    r"|vintage|retro)\b",
+    re.IGNORECASE,
+)
+
+
+def ask_llm(messages: list[tuple[str, str]], viewer_text: str) -> SearchPlan:
+    """Get a plan from the LLM, falling back to a plain-text search."""
+
+    try:
+        response = llm.invoke(messages)
+        plan = SearchPlan.model_validate(json.loads(response.content))
+
+        # The small model sometimes adds dates nobody asked for.
+        if not TIME_WORDS.search(viewer_text):
+            plan.released_after = plan.released_before = None
+
+        return plan
+
+    except (json.JSONDecodeError, ValidationError, ValueError) as error:
+        print(f"\nWarning: could not read the LLM's plan ({error}).")
+        request = next(
+            text for role, text in messages if role == "human"
+        )
+        return SearchPlan(
+            summary=request,
+            synopsis_words=re.findall(r"[a-z]{4,}", request.casefold()),
+        )
+
+
+# Turning the plan into a TMDB search
+
+def resolve_genres(names: list[str], media_type: str) -> tuple[list[int], list[str]]:
+    """Return (TMDB ids, names TMDB doesn't have for this media type)."""
+
+    lookup = genre_lookup(media_type)
+    ids, missing = [], []
+    for name in names:
+        id_ = lookup.get(name.casefold())
+        if id_:
+            if id_ not in ids:
+                ids.append(id_)
+        else:
+            missing.append(name)
+    return ids, missing
+
+
+def resolve_keywords(words: list[str]) -> list[dict]:
+    """Find each keyword in TMDB's keyword list so it matches real tags."""
+
+    found = []
+    for word in words[:MAX_KEYWORDS]:
+        results = tmdb_get(
+            "/search/keyword", {"query": word}
+        ).get("results", [])
+        exact = [
+            k for k in results
+            if k["name"].casefold() == word.casefold()
         ]
-    )
+        if exact or results:
+            found.append((exact or results)[0])
+    return found
 
+
+def resolve_actor(name: str) -> dict | None:
+    people = tmdb_get(
+        "/search/person", {"query": name}
+    ).get("results", [])
+    actors = [
+        p for p in people
+        if p.get("known_for_department") == "Acting"
+    ] or people
+    return max(actors, key=lambda p: p.get("popularity", 0), default=None)
+
+
+def build_search(plan: SearchPlan) -> dict:
+    """Validate the plan against TMDB and turn it into concrete filters."""
+
+    search = {
+        "media": plan.media,
+        "keywords": resolve_keywords(plan.keywords),
+        "actor": resolve_actor(plan.actor) if plan.actor else None,
+        "by_media": {},
+        "dropped": [],
+    }
+
+    for media_type in plan.media:
+        genres, missing = resolve_genres(plan.genres, media_type)
+        excluded, _ = resolve_genres(plan.exclude_genres, media_type)
+        if media_type == "tv":
+            excluded += [
+                id_ for id_ in TV_NOISE_GENRES if id_ not in genres
+            ]
+        search["by_media"][media_type] = {
+            "genres": genres,
+            "excluded": [id_ for id_ in excluded if id_ not in genres],
+        }
+        search["dropped"] += [
+            f"{name} ({media_type})" for name in missing
+        ]
+
+    return search
+
+
+def date_range(plan: SearchPlan) -> tuple[str | None, str]:
+    """Never recommend titles that haven't been released yet."""
+
+    today = date.today().isoformat()
+    before = min(plan.released_before or today, today)
+    return plan.released_after, before
+
+
+def discover(plan: SearchPlan, search: dict) -> list[dict]:
+    """Run TMDB discover with the validated filters."""
+
+    after, before = date_range(plan)
     candidates = []
 
-    for media_type in media_types:
-        genres = genre_filter(preferences, media_type)
-
-        if genres is None:
-            continue
-
+    for media_type in search["media"]:
+        filters = search["by_media"][media_type]
+        date_field = (
+            "primary_release_date" if media_type == "movie"
+            else "first_air_date"
+        )
         params = {
             "sort_by": "popularity.desc",
             "include_adult": "false",
             "language": "en-US",
+            "vote_count.gte": 10,
+            f"{date_field}.lte": before,
         }
-
-        if genres:
-            params["with_genres"] = ",".join(
-                str(genre_id) for genre_id in genres
+        if after:
+            params[f"{date_field}.gte"] = after
+        if filters["genres"]:
+            # Any of the genres; ranking rewards titles with more of them.
+            params["with_genres"] = "|".join(map(str, filters["genres"]))
+        if filters["excluded"]:
+            params["without_genres"] = ",".join(map(str, filters["excluded"]))
+        if plan.language:
+            params["with_original_language"] = plan.language
+        if search["keywords"]:
+            params["with_keywords"] = "|".join(
+                str(k["id"]) for k in search["keywords"]
             )
-
-        if preferences.animation_preference == "anime":
-            params["with_original_language"] = "ja"
 
         for page in range(1, DISCOVERY_PAGES + 1):
             data = tmdb_get(
-                f"/discover/{media_type}",
-                {**params, "page": page},
+                f"/discover/{media_type}", {**params, "page": page}
             )
-
             for item in data.get("results", []):
                 if isinstance(item.get("id"), int):
                     candidate = format_title(item, media_type)
-
                     if candidate["title"]:
                         candidates.append(candidate)
+            if page >= data.get("total_pages", 0):
+                break
 
     return candidates
 
 
-def actor_titles(
-    preferences: UserPreferences,
-) -> list[dict]:
-    """Retrieve matching credits for one requested actor."""
+def actor_credits(plan: SearchPlan, search: dict) -> list[dict]:
+    """An actor's credits, filtered the same way discover would."""
 
-    name = preferences.actors[0]
-
-    people = tmdb_get(
-        "/search/person", {"query": name}
-    ).get("results", [])
-
-    matches = [
-        person for person in people
-        if person.get("name", "").casefold() == name.casefold()
-    ]
-
-    if not matches:
+    actor = search["actor"]
+    if not actor:
         return []
 
-    actor = max(
-        matches,
-        key=lambda item: item.get("popularity", 0),
-    )
-
-    data = tmdb_get(
-        f"/person/{actor['id']}/combined_credits"
-    )
-
+    after, before = date_range(plan)
+    data = tmdb_get(f"/person/{actor['id']}/combined_credits")
     candidates = []
-    genre_cache = {}
 
     for item in data.get("cast", []):
         media_type = item.get("media_type")
-
-        if media_type not in ("movie", "tv"):
+        if media_type not in search["media"]:
             continue
-
         if not isinstance(item.get("id"), int):
             continue
-
-        if (
-            preferences.content_type == "movie"
-            and media_type != "movie"
-        ):
+        # Skip cameos, voice parts and talk-show guest spots.
+        if media_type == "movie" and item.get("order", 99) > 5:
             continue
-
-        if (
-            preferences.content_type == "tv_show"
-            and media_type != "tv"
-        ):
+        if media_type == "tv" and (item.get("episode_count") or 0) < 3:
             continue
-
-        if media_type == "tv" and any(
-            genre in (10767, 10764)
-            for genre in (item.get("genre_ids") or [])
-        ):
+        if "voice" in (item.get("character") or "").casefold():
             continue
-
-        if media_type not in genre_cache:
-            genre_cache[media_type] = genre_filter(
-                preferences, media_type
-            )
-
-        required = genre_cache[media_type]
-
-        if required is None:
+        # Skip shorts, featurettes, TV movies and documentaries.
+        if (item.get("vote_count") or 0) < 50:
             continue
-
-        if not all(
-            genre in (item.get("genre_ids") or [])
-            for genre in required
-        ):
-            continue
-
-        if (
-            preferences.animation_preference == "anime"
-            and item.get("original_language") != "ja"
+        if set(item.get("genre_ids") or []) & {10770, 99} - set(
+            search["by_media"][media_type]["genres"]
         ):
             continue
 
         candidate = format_title(item, media_type)
+        filters = search["by_media"][media_type]
+        genres = set(candidate["genre_ids"])
+        released = candidate["release_date"]
 
-        if candidate["title"]:
-            candidates.append(candidate)
+        if not candidate["title"] or not released:
+            continue
+        if filters["genres"] and not genres & set(filters["genres"]):
+            continue
+        if genres & set(filters["excluded"]):
+            continue
+        if plan.language and candidate["original_language"] != plan.language:
+            continue
+        if released > before or (after and released < after):
+            continue
+
+        candidates.append(candidate)
 
     return candidates
 
 
-# Deterministic ranking
+# Ranking
 
-TONE_KEYWORDS = {
-    "funny": {
-        "comedy", "funny", "humor", "humour",
-        "hilarious", "witty", "lighthearted",
-    },
-    "relaxed": {
-        "relaxing", "gentle", "quiet", "charming",
-        "heartwarming", "cozy", "peaceful",
-        "lighthearted", "slice of life",
-    },
-    "sad": {
-        "grief", "loss", "tragedy", "heartbreaking",
-        "melancholy", "mourning", "sorrow",
-    },
-}
-
-
-def keyword_matches(text: str, keywords: set[str]) -> int:
-    """Count distinct whole-word or phrase matches."""
-
+def word_hits(text: str, words: list[str]) -> list[str]:
     text = text.casefold()
-
-    return sum(
-        bool(re.search(
-            rf"\b{re.escape(keyword)}\b", text
-        ))
-        for keyword in keywords
-    )
-
-
-def score_candidate(
-    candidate: dict,
-    preferences: UserPreferences,
-) -> tuple[float, list[str]]:
-    """Score available evidence without inventing metadata."""
-
-    score = 0.0
-    evidence = []
-
-    genre_map = get_genres_cached(candidate["media_type"])
-
-    matched_genres = [
-        genre
-        for genre in preferences.genres
-        if genre_map.get(genre) in candidate["genre_ids"]
+    return [
+        word for word in words
+        if re.search(rf"\b{re.escape(word.casefold())}", text)
     ]
-
-    if matched_genres:
-        score += 5 * len(matched_genres)
-        evidence.append(
-            "TMDB genres: " + ", ".join(matched_genres)
-        )
-
-    overview = candidate["overview"]
-
-    for theme in preferences.themes:
-        words = set(re.findall(
-            r"[a-z]{3,}", theme.casefold()
-        ))
-
-        matches = keyword_matches(overview, words)
-
-        if matches:
-            score += 3 * matches
-            evidence.append(
-                f"Synopsis mentions theme: {theme}"
-            )
-
-    tone = preferences.tone.casefold()
-
-    tone_groups = set()
-
-    if any(word in tone for word in ("funny", "humor", "comedic")):
-        tone_groups.add("funny")
-
-    if any(word in tone for word in (
-        "relax", "light", "chill", "low-key", "gentle"
-    )):
-        tone_groups.add("relaxed")
-
-    if any(word in tone for word in (
-        "sad", "melanchol", "tragic"
-    )):
-        tone_groups.add("sad")
-
-    for group in tone_groups:
-        matches = keyword_matches(
-            overview, TONE_KEYWORDS[group]
-        )
-
-        if matches:
-            score += min(matches, 3)
-            evidence.append(
-                f"Synopsis has {group}-related wording"
-            )
-
-    # Ratings are a weak tie-breaker, not a relevance signal.
-    if candidate["vote_count"] >= 50:
-        score += min(candidate["vote_average"], 10) / 100
-
-    return score, evidence
-
-
-_GENRE_CACHE = {}
-
-
-def get_genres_cached(media_type: str) -> dict[str, int]:
-    """Cache genre definitions for the current application run."""
-
-    if media_type not in _GENRE_CACHE:
-        _GENRE_CACHE[media_type] = get_genres(media_type)
-
-    return _GENRE_CACHE[media_type]
 
 
 def rank_titles(
     candidates: list[dict],
-    preferences: UserPreferences,
+    plan: SearchPlan,
+    search: dict,
+    seen: set[tuple[int, str]],
 ) -> list[dict]:
-    """Select the strongest catalogue-backed matches."""
+    """Rank candidates by how much of the plan they match."""
 
+    unique = {
+        (c["tmdb_id"], c["media_type"]): c for c in candidates
+        if (c["tmdb_id"], c["media_type"]) not in seen
+    }
     ranked = []
 
-    for candidate in candidates:
-        score, evidence = score_candidate(
-            candidate, preferences
+    for candidate in unique.values():
+        media_type = candidate["media_type"]
+        names = genre_names(media_type)
+        wanted = search["by_media"][media_type]["genres"]
+        matched_genres = [
+            names[id_] for id_ in wanted if id_ in candidate["genre_ids"]
+        ]
+        matched_words = word_hits(
+            candidate["overview"], plan.synopsis_words
         )
 
-        ranked.append({
-            **candidate,
-            "score": score,
-            "evidence": evidence,
-        })
+        evidence = []
+        if matched_genres:
+            evidence.append("Genres: " + ", ".join(matched_genres))
+        if matched_words:
+            evidence.append(
+                "Synopsis mentions: " + ", ".join(matched_words)
+            )
+        if search["actor"]:
+            evidence.append(f"Stars {search['actor']['name']}")
 
-    ranked.sort(
-        key=lambda item: item["score"],
-        reverse=True,
-    )
+        score = (
+            5 * len(matched_genres)
+            + 2 * len(matched_words)
+            + min(candidate["vote_average"], 10) / 10
+            + min(candidate["popularity"], 100) / 100
+        )
+        ranked.append({**candidate, "score": score, "evidence": evidence})
 
-    # Do not present ratings alone as relevance evidence.
-    return [
-        item for item in ranked
-        if item["evidence"]
-    ][:MAX_RECOMMENDATIONS]
+    ranked.sort(key=lambda item: item["score"], reverse=True)
+    return ranked[:MAX_RECOMMENDATIONS]
 
 
 # Curated character matching
@@ -688,144 +576,48 @@ def load_character_profiles() -> list[CharacterProfile]:
     with CHARACTER_FILE.open("r", encoding="utf-8") as file:
         records = json.load(file)
 
-    return [
-        CharacterProfile.model_validate(item)
-        for item in records
-    ]
+    return [CharacterProfile.model_validate(item) for item in records]
 
 
-def character_matches(
-    preferences: UserPreferences,
-) -> list[CharacterProfile]:
-    """Match appearance and personality as independent traits."""
+def character_titles(plan: SearchPlan) -> list[dict]:
+    """Titles whose curated characters have every requested trait."""
 
-    request = " ".join(
-        preferences.character_preferences
-    ).casefold()
-
-    requested_traits = {
-        trait for trait in (
-            "moody", "playful", "teasing", "guarded",
-            "brooding", "reserved", "dramatic",
-            "shy", "confident", "cheerful",
-        )
-        if re.search(rf"\b{trait}\b", request)
-    }
-
-    needs_blond = bool(re.search(
-        r"\b(blond|blonde|fair-haired)\b", request
-    ))
-
-    needs_lead = bool(re.search(
-        r"\b(hero|heroine|lead|protagonist)\b", request
-    ))
-
-    if not (requested_traits or needs_blond or needs_lead):
-        return []
-
+    wanted = {trait.casefold() for trait in plan.character_traits}
     results = []
 
     for profile in load_character_profiles():
-        if (
-            preferences.content_type == "movie"
-            and profile.media_type != "movie"
-        ):
+        if profile.media_type not in plan.media:
             continue
 
-        if (
-            preferences.content_type == "tv_show"
-            and profile.media_type != "tv"
-        ):
+        known = {
+            *(t.casefold() for t in profile.traits),
+            *(r.casefold() for r in profile.roles),
+            profile.hair_color.casefold(),
+        }
+        if "blonde" in known:
+            known.add("blond")
+        if not wanted <= known:
             continue
 
-        if (
-            preferences.animation_preference == "anime"
-            and profile.animation != "anime"
-        ):
-            continue
-
-        if not set(preferences.genres).issubset(
-            {genre.casefold() for genre in profile.genres}
-        ):
-            continue
-
-        if needs_blond and profile.hair_color.casefold() not in (
-            "blond", "blonde"
-        ):
-            continue
-
-        if not requested_traits.issubset(
-            {trait.casefold() for trait in profile.traits}
-        ):
-            continue
-
-        if needs_lead and not (
-            {"hero", "heroine", "lead", "protagonist"}
-            & {role.casefold() for role in profile.roles}
-        ):
-            continue
-
-        results.append(profile)
-
-    return results
-
-
-def resolve_character_titles(
-    preferences: UserPreferences,
-) -> list[dict]:
-    """Resolve matched character profiles to TMDB titles."""
-
-    results = []
-    seen = set()
-
-    for profile in character_matches(preferences):
-        field = (
-            "title" if profile.media_type == "movie"
-            else "name"
-        )
-
+        field = "title" if profile.media_type == "movie" else "name"
         data = tmdb_get(
-            f"/search/{profile.media_type}",
-            {"query": profile.title},
+            f"/search/{profile.media_type}", {"query": profile.title}
         )
-
-        def normalized(value):
-            return re.sub(
-                r"[^a-z0-9]", "", value.casefold()
-            )
-
         match = next(
             (
                 item for item in data.get("results", [])
-                if normalized(item.get(field, ""))
-                == normalized(profile.title)
+                if item.get(field, "").casefold() == profile.title.casefold()
             ),
             None,
         )
-
         if match is None:
             continue
 
-        candidate = format_title(
-            match, profile.media_type
-        )
-
-        key = (
-            candidate["tmdb_id"],
-            candidate["media_type"],
-        )
-
-        if key in seen:
-            continue
-
-        seen.add(key)
-
+        candidate = format_title(match, profile.media_type)
         candidate["evidence"] = [
             f"Curated character: {profile.character}",
-            f"Hair: {profile.hair_color}",
             "Traits: " + ", ".join(profile.traits),
         ]
-
         results.append(candidate)
 
         if len(results) >= MAX_RECOMMENDATIONS:
@@ -836,140 +628,159 @@ def resolve_character_titles(
 
 # Command-line interface
 
+def describe_search(plan: SearchPlan, search: dict) -> None:
+    """Show what the LLM decided, so the viewer can correct it."""
+
+    print(f"\nSearching for: {plan.summary or '(no summary)'}")
+
+    parts = ["media: " + " + ".join(plan.media)]
+    for media_type in plan.media:
+        names = genre_names(media_type)
+        filters = search["by_media"][media_type]
+        if filters["genres"]:
+            parts.append(
+                f"{media_type} genres: "
+                + ", ".join(names[i] for i in filters["genres"])
+            )
+        shown = [
+            names[i] for i in filters["excluded"]
+            if i not in TV_NOISE_GENRES
+        ]
+        if shown:
+            parts.append(f"{media_type} excluding: " + ", ".join(shown))
+    if plan.language:
+        parts.append(f"language: {plan.language}")
+    if plan.released_after or plan.released_before:
+        parts.append(
+            f"released: {plan.released_after or '…'} to "
+            f"{plan.released_before or 'now'}"
+        )
+    if search["actor"]:
+        parts.append(f"actor: {search['actor']['name']}")
+    elif plan.actor:
+        parts.append(f"actor: {plan.actor} (not found on TMDB)")
+    if search["keywords"]:
+        parts.append(
+            "keywords: " + ", ".join(k["name"] for k in search["keywords"])
+        )
+    if plan.character_traits:
+        parts.append("character: " + ", ".join(plan.character_traits))
+    if search["dropped"]:
+        parts.append("ignored genres: " + ", ".join(search["dropped"]))
+
+    for part in parts:
+        print(f"  {part}")
+
+
 def display_recommendations(results: list[dict]) -> None:
     """Print catalogue-backed recommendations."""
 
     print("\n--- LazyMovie Recommendations ---")
 
-    if not results:
-        print("No sufficiently supported matches found.")
-        return
-
     for index, item in enumerate(results, 1):
         year = item["release_date"][:4] or "Unknown"
-
         print(f"\n{index}. {item['title']} ({year})")
-
         for detail in item["evidence"]:
             print(f"   {detail}")
-
         print(
-            "   TMDB: "
-            f"https://www.themoviedb.org/"
+            "   TMDB: https://www.themoviedb.org/"
             f"{item['media_type']}/{item['tmdb_id']}"
         )
 
 
+def search_titles(
+    plan: SearchPlan, seen: set[tuple[int, str]]
+) -> tuple[list[dict], dict]:
+    search = build_search(plan)
+    describe_search(plan, search)
+
+    if plan.character_traits and CHARACTER_FILE.exists():
+        results = character_titles(plan)
+        if results:
+            return results, search
+
+    candidates = (
+        actor_credits(plan, search)
+        if search["actor"]
+        else discover(plan, search)
+    )
+
+    # Keywords can be too narrow; retry without them before giving up.
+    if not candidates and search["keywords"] and not search["actor"]:
+        print("  (no matches with those keywords; retrying without them)")
+        search["keywords"] = []
+        candidates = discover(plan, search)
+
+    return rank_titles(candidates, plan, search, seen), search
+
+
 def main() -> None:
-    """Run the recommendation pipeline and measure latency."""
+    """Plan, search, show results, then refine from the viewer's feedback."""
 
-    request = input(
-        "What would you like to watch? "
-    ).strip()
-
+    request = input("What would you like to watch? ").strip()
     if not request:
         print("Please enter a viewing request.")
         return
 
-    timings = {}
-    start_total = perf_counter()
+    messages = [("system", system_prompt()), ("human", request)]
+    viewer_text = request
+    seen: set[tuple[int, str]] = set()
 
-    try:
+    for _ in range(MAX_ROUNDS):
         start = perf_counter()
-        preferences = extract_preferences(request)
+        plan = ask_llm(messages, viewer_text)
 
-        timings["Preference extraction"] = (
-            perf_counter() - start
-        )
+        planning = perf_counter() - start
+        messages.append(("ai", plan.model_dump_json()))
 
-        print("\n--- Extracted Preferences ---")
-        print(json.dumps(
-            preferences.model_dump(), indent=2
-        ))
-
-        if preferences.exclusions:
-            print(
-                "\nExclusions require independent "
-                "content verification."
-            )
-            return
-
-        if len(preferences.actors) > 1:
-            print("Multiple-actor search is unsupported.")
-            return
+        if plan.question:
+            answer = input(f"\n{plan.question} ").strip()
+            if not answer:
+                return
+            viewer_text += ". " + answer
+            messages = [("system", system_prompt()), ("human", viewer_text)]
+            continue
 
         start = perf_counter()
+        results, _ = search_titles(plan, seen)
+        searching = perf_counter() - start
 
-        if preferences.character_preferences:
-            results = resolve_character_titles(preferences)
-            timings["Character lookup"] = (
-                perf_counter() - start
-            )
-
-            display_recommendations(results)
-
-            if not results:
-                print(
-                    "\nThe curated character catalogue "
-                    "has limited coverage."
-                )
-
-            return
-
-        candidates = (
-            actor_titles(preferences)
-            if preferences.actors
-            else discover_titles(preferences)
-        )
-
-        candidates = list({
-            (item["tmdb_id"], item["media_type"]): item
-            for item in candidates
-        }.values())
-
-        timings["TMDB retrieval"] = (
-            perf_counter() - start
-        )
-
-        print(
-            f"\nRetrieved {len(candidates)} "
-            "TMDB candidates."
-        )
-
-        start = perf_counter()
-        results = rank_titles(
-            candidates, preferences
-        )
-        timings["Python ranking"] = (
-            perf_counter() - start
-        )
+        if not results:
+            print("\nNo matches for that search.")
+            messages.append((
+                "human",
+                "That search found no titles. Loosen the least important "
+                "constraint, or if you can't tell which, set question.",
+            ))
+            continue
 
         display_recommendations(results)
-
+        seen |= {(r["tmdb_id"], r["media_type"]) for r in results}
         print(
-            "\nTone and themes are estimated from "
-            "catalogue metadata, not verified."
-        )
-        print(
-            "Streaming availability is not verified."
+            f"\n(LLM {planning:.1f} s, TMDB {searching:.1f} s. "
+            "Streaming availability is not checked.)"
         )
 
-    finally:
-        timings["Total"] = (
-            perf_counter() - start_total
-        )
+        feedback = input(
+            "\nNot quite right? Say what to change, or press Enter to finish: "
+        ).strip()
+        if not feedback:
+            return
 
-        print("\n--- Performance ---")
+        # Small models are poor at editing an earlier plan, so fold the
+        # feedback into the request and plan from scratch.
+        viewer_text += ". Also: " + feedback
+        messages = [("system", system_prompt()), ("human", viewer_text)]
 
-        for stage, seconds in timings.items():
-            print(
-                f"{stage:<23} {seconds:>7.2f} s"
-            )
+    print("\nLet's stop here. Try a new request with more detail.")
 
 
 if __name__ == "__main__":
     try:
         main()
+
+    except (KeyboardInterrupt, EOFError):
+        print()
 
     except requests.RequestException as error:
         print(f"\nTMDB error: {error}")
@@ -977,10 +788,11 @@ if __name__ == "__main__":
     except ResponseError as error:
         print(f"\nOllama error: {error}")
 
-    except (
-        ValidationError, ValueError, TypeError
-    ) as error:
-        print(f"\nProcessing error: {error}")
+    except httpx.ConnectError:
+        print(
+            "\nCan't reach Ollama. Start the Ollama app "
+            "(or run `ollama serve`) and try again."
+        )
 
     except OSError as error:
         print(f"\nFile error: {error}")

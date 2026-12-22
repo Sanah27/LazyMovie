@@ -12,11 +12,15 @@ movies or shows that don't exist.
 
 ## How it works
 
-1. **Understand:** a local LLM (`qwen3:4b` via Ollama) turns the request into
-   structured preferences: genres, mood, tone, actors, movie or TV, and anime.
-2. **Retrieve:** candidate titles are pulled from the TMDB API.
-3. **Rank:** Python scores the candidates against those preferences and shows
-   the top three, each with a TMDB link.
+1. **Plan:** a local LLM (`qwen3:4b` via Ollama) turns the request into a TMDB
+   search: genres to include or avoid, language, release dates, actor and
+   topic keywords.
+2. **Check:** Python validates the plan against TMDB's real genres and
+   keywords, so the model can't break the search or invent titles.
+3. **Search and rank:** TMDB returns matching titles, and Python shows the top
+   three, each with the reasons it matched and a TMDB link.
+4. **Refine:** if the picks aren't right, say what to change ("more recent",
+   "live action only") and it searches again with new titles.
 
 ## Tech
 
