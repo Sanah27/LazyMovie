@@ -1,12 +1,8 @@
 
-"""LazyMovie: LLM-planned, TMDB-grounded movie and TV recommendations.
-
-The LLM turns a request into a TMDB search plan; Python validates the plan
-against TMDB's real genres and keywords, runs it, and ranks the results.
-The LLM never names titles itself, so every recommendation exists.
-"""
+"""LazyMovie: LLM-planned, TMDB-grounded movie and TV recommendations."""
 
 import json
+import math
 import os
 import re
 from datetime import date
@@ -18,7 +14,7 @@ import httpx
 import requests
 from dotenv import load_dotenv
 from langchain_ollama import ChatOllama
-from ollama import ResponseError
+from ollama import ResponseError, embed
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 
@@ -31,6 +27,19 @@ TMDB_TOKEN = os.getenv("TMDB_READ_ACCESS_TOKEN")
 CHARACTER_FILE = Path(__file__).with_name("character_profiles.json")
 
 MODEL_NAME = "qwen3:4b"
+EMBED_MODEL = "nomic-embed-text"
+# Set LAZYMOVIE_EMBEDDINGS=0 to rank by keyword matching only.
+USE_EMBEDDINGS = os.getenv("LAZYMOVIE_EMBEDDINGS", "1") != "0"
+PLOT_WEIGHT = 8
+# Similarity thresholds for weak and strong plot matches.
+SIM_WEAK, SIM_STRONG = 0.42, 0.60
+PLOT_CLOSE, PLOT_GOOD = 0.58, 0.52  # raw similarity needed for each label
+EMBED_CACHE = Path(__file__).with_name(".cache") / "embeddings.json"
+# Format words describe movie vs TV (handled by filters), not the plot.
+FORMAT_WORDS = re.compile(
+    r"\b(tv|television|shows?|series|movies?|films?|episodes?|seasons?)\b",
+    re.IGNORECASE,
+)
 MAX_RECOMMENDATIONS = 3
 DISCOVERY_PAGES = 2
 MAX_KEYWORDS = 3
@@ -189,11 +198,7 @@ def tmdb_genres(media_type: str) -> list[dict]:
 
 
 def genre_lookup(media_type: str) -> dict[str, int]:
-    """Map genre names, including halves of merged TV genres, to ids.
-
-    TMDB merges some TV genres ("Sci-Fi & Fantasy"), so "science fiction"
-    or "fantasy" must still find the right TV genre.
-    """
+    """Map genre names, including halves of merged TV genres, to ids."""
 
     lookup = {}
     for genre in tmdb_genres(media_type):
@@ -308,7 +313,6 @@ def ask_llm(messages: list[tuple[str, str]], viewer_text: str) -> SearchPlan:
         response = llm.invoke(messages)
         plan = SearchPlan.model_validate(json.loads(response.content))
 
-        # The small model sometimes adds dates nobody asked for.
         if not TIME_WORDS.search(viewer_text):
             plan.released_after = plan.released_before = None
 
@@ -356,6 +360,31 @@ def resolve_keywords(words: list[str]) -> list[dict]:
         ]
         if exact or results:
             found.append((exact or results)[0])
+    return found
+
+
+def fallback_keywords(text: str) -> list[str]:
+    """TMDB keywords that exactly match the viewer's own words."""
+
+    phrases = [text.strip()] + [
+        word for word in re.findall(r"[a-z][a-z-]{3,}", text.casefold())
+        if word not in {"something", "anything", "movie", "movies", "show",
+                        "shows", "series", "film", "films", "watch", "want"}
+    ]
+    found = []
+    for phrase in dict.fromkeys(phrases):
+        results = tmdb_get(
+            "/search/keyword", {"query": phrase}
+        ).get("results", [])
+        match = next(
+            (k["name"] for k in results
+             if k["name"].casefold() == phrase.casefold()),
+            None,
+        )
+        if match and match not in found:
+            found.append(match)
+        if len(found) >= MAX_KEYWORDS:
+            break
     return found
 
 
@@ -518,21 +547,113 @@ def word_hits(text: str, words: list[str]) -> list[str]:
     ]
 
 
+def cosine(left: list[float], right: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(left, right))
+    norm = math.sqrt(sum(a * a for a in left) * sum(b * b for b in right))
+    return dot / norm if norm else 0.0
+
+
+_embed_cache: dict[str, list[float]] | None = None
+
+
+def load_embed_cache() -> dict[str, list[float]]:
+    global _embed_cache
+    if _embed_cache is None:
+        try:
+            _embed_cache = json.loads(EMBED_CACHE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _embed_cache = {}
+    return _embed_cache
+
+
+def save_embed_cache() -> None:
+    try:
+        EMBED_CACHE.parent.mkdir(exist_ok=True)
+        EMBED_CACHE.write_text(json.dumps(_embed_cache), encoding="utf-8")
+    except OSError:
+        pass  # A cache that can't be written just means slower searches.
+
+
+def plot_vectors(candidates: list[dict]) -> list[list[float]]:
+    """Embeddings of each candidate's plot, reusing ones saved earlier."""
+
+    cache = load_embed_cache()
+    keys = [
+        f"{c['media_type']}:{c['tmdb_id']}:{hash_text(c['overview'])}"
+        for c in candidates
+    ]
+    missing = [i for i, key in enumerate(keys) if key not in cache]
+
+    if missing:
+        texts = [
+            f"search_document: {candidates[i]['title']}. "
+            f"{candidates[i]['overview']}"
+            for i in missing
+        ]
+        vectors = embed(model=EMBED_MODEL, input=texts)["embeddings"]
+        for i, vector in zip(missing, vectors):
+            cache[keys[i]] = [round(x, 5) for x in vector]
+        save_embed_cache()
+
+    return [cache[key] for key in keys]
+
+
+def hash_text(text: str) -> str:
+    """Short, stable fingerprint so a changed plot gets a new embedding."""
+
+    return format(sum(ord(ch) * (i + 1) for i, ch in enumerate(text)) % 10**8, "x")
+
+
+def plot_scores(
+    query: str, candidates: list[dict]
+) -> list[tuple[float, float]] | None:
+    """How closely each plot matches the request in meaning, 0-1."""
+
+    if not USE_EMBEDDINGS or not candidates:
+        return None
+
+    query = re.sub(r"\s+", " ", FORMAT_WORDS.sub(" ", query)).strip()
+    try:
+        query_vector = embed(
+            model=EMBED_MODEL, input=[f"search_query: {query}"]
+        )["embeddings"][0]
+        vectors = plot_vectors(candidates)
+    except (ResponseError, httpx.HTTPError, OSError) as error:
+        print(
+            f"  (plot matching unavailable, using keywords: {error}. "
+            f"Run `ollama pull {EMBED_MODEL}` to enable it.)"
+        )
+        return None
+
+    similarity = [cosine(query_vector, v) for v in vectors]
+    low, high = min(similarity), max(similarity)
+    spread = high - low
+
+    scores = []
+    for sim in similarity:
+        relative = (sim - low) / spread if spread else 0.0
+        absolute = min(max((sim - SIM_WEAK) / (SIM_STRONG - SIM_WEAK), 0), 1)
+        scores.append((0.5 * relative + 0.5 * absolute, sim))
+    return scores
+
+
 def rank_titles(
     candidates: list[dict],
     plan: SearchPlan,
     search: dict,
     seen: set[tuple[int, str]],
+    query: str,
 ) -> list[dict]:
-    """Rank candidates by how much of the plan they match."""
+    """Rank candidates by genre fit and how closely their plots match."""
 
-    unique = {
+    unique = list({
         (c["tmdb_id"], c["media_type"]): c for c in candidates
         if (c["tmdb_id"], c["media_type"]) not in seen
-    }
+    }.values())
+    plots = plot_scores(query, unique)
     ranked = []
 
-    for candidate in unique.values():
+    for index, candidate in enumerate(unique):
         media_type = candidate["media_type"]
         names = genre_names(media_type)
         wanted = search["by_media"][media_type]["genres"]
@@ -546,6 +667,11 @@ def rank_titles(
         evidence = []
         if matched_genres:
             evidence.append("Genres: " + ", ".join(matched_genres))
+        plot, similarity = plots[index] if plots else (0.0, 0.0)
+        if plots and similarity >= PLOT_CLOSE:
+            evidence.append("Plot closely matches your request")
+        elif plots and similarity >= PLOT_GOOD:
+            evidence.append("Plot is a good match for your request")
         if matched_words:
             evidence.append(
                 "Synopsis mentions: " + ", ".join(matched_words)
@@ -555,7 +681,8 @@ def rank_titles(
 
         score = (
             5 * len(matched_genres)
-            + 2 * len(matched_words)
+            + PLOT_WEIGHT * plot
+            + (1 if plots else 2) * len(matched_words)
             + min(candidate["vote_average"], 10) / 10
             + min(candidate["popularity"], 100) / 100
         )
@@ -628,6 +755,16 @@ def character_titles(plan: SearchPlan) -> list[dict]:
 
 # Command-line interface
 
+def has_filters(plan: SearchPlan) -> bool:
+    """Whether the plan gives TMDB anything to search on."""
+
+    return any((
+        plan.genres, plan.exclude_genres, plan.language, plan.actor,
+        plan.keywords, plan.released_after, plan.released_before,
+        plan.character_traits,
+    ))
+
+
 def describe_search(plan: SearchPlan, search: dict) -> None:
     """Show what the LLM decided, so the viewer can correct it."""
 
@@ -689,7 +826,7 @@ def display_recommendations(results: list[dict]) -> None:
 
 
 def search_titles(
-    plan: SearchPlan, seen: set[tuple[int, str]]
+    plan: SearchPlan, seen: set[tuple[int, str]], query: str
 ) -> tuple[list[dict], dict]:
     search = build_search(plan)
     describe_search(plan, search)
@@ -711,7 +848,7 @@ def search_titles(
         search["keywords"] = []
         candidates = discover(plan, search)
 
-    return rank_titles(candidates, plan, search, seen), search
+    return rank_titles(candidates, plan, search, seen, query), search
 
 
 def main() -> None:
@@ -733,6 +870,19 @@ def main() -> None:
         planning = perf_counter() - start
         messages.append(("ai", plan.model_dump_json()))
 
+        if not plan.question and not has_filters(plan):
+            # Fall back to TMDB's own keyword tags for the viewer's words.
+            found = fallback_keywords(viewer_text)
+            if not found:
+                print(
+                    "\nI couldn't turn that into a search. Try describing a "
+                    "genre, mood, actor or setting, e.g. \"a cozy mystery "
+                    "show\"."
+                )
+                return
+            plan.keywords = found
+            plan.summary = "Titles TMDB tags with: " + ", ".join(found)
+
         if plan.question:
             answer = input(f"\n{plan.question} ").strip()
             if not answer:
@@ -742,7 +892,7 @@ def main() -> None:
             continue
 
         start = perf_counter()
-        results, _ = search_titles(plan, seen)
+        results, _ = search_titles(plan, seen, viewer_text)
         searching = perf_counter() - start
 
         if not results:
@@ -767,8 +917,6 @@ def main() -> None:
         if not feedback:
             return
 
-        # Small models are poor at editing an earlier plan, so fold the
-        # feedback into the request and plan from scratch.
         viewer_text += ". Also: " + feedback
         messages = [("system", system_prompt()), ("human", viewer_text)]
 

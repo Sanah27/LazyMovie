@@ -17,8 +17,10 @@ movies or shows that don't exist.
    topic keywords.
 2. **Check:** Python validates the plan against TMDB's real genres and
    keywords, so the model can't break the search or invent titles.
-3. **Search and rank:** TMDB returns matching titles, and Python shows the top
-   three, each with the reasons it matched and a TMDB link.
+3. **Search and rank:** TMDB returns matching titles. Python ranks them by
+   genre fit and by how closely each plot matches the request in meaning,
+   using embeddings (`nomic-embed-text`), and shows the top three with the
+   reasons they matched and a TMDB link.
 4. **Refine:** if the picks aren't right, say what to change ("more recent",
    "live action only") and it searches again with new titles.
 
@@ -28,5 +30,6 @@ Python · Ollama · LangChain · Pydantic · TMDB API
 
 ## Run it
 
-Install Ollama, run `ollama pull qwen3:4b`, and install the Python packages.
+Install Ollama, run `ollama pull qwen3:4b` and `ollama pull nomic-embed-text`,
+and install the Python packages.
 Then add `TMDB_READ_ACCESS_TOKEN=...` to a `.env` file and run `python app.py`.
